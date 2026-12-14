@@ -171,10 +171,24 @@ class GatewayTurnProgressMixin:
         )
 
     def _agent_interrupted(self) -> bool:
-        """True once the user sent `stop` (agent_holder[0] is the shared agent handle)."""
+        """True once the user actually sent `stop` (agent_holder[0] is the shared agent handle).
+
+        ``is_interrupted`` is not that signal: ``agent/interrupt_control.py`` sets
+        ``_interrupt_requested`` for a SOFT interrupt too, and a mid-run redirect/steer is one
+        ("redirect (a mid-request correction) is not a Stop"). Nothing clears it until the next
+        turn, so one correction early in a long turn silenced progress for the rest of it. Only a
+        real stop sets the ``_hard_interrupt_requested`` Event; runtimes without it keep the old
+        behaviour.
+        """
         try:
             agent = self._ctx.agent_holder[0] if self._ctx.agent_holder else None
-            return bool(agent is not None and getattr(agent, "is_interrupted", False))
+            if agent is None:
+                return False
+            hard = getattr(agent, "_hard_interrupt_requested", None)
+            if hard is None:
+                return bool(getattr(agent, "is_interrupted", False))
+            is_set = getattr(hard, "is_set", None)
+            return bool(is_set()) if callable(is_set) else bool(hard)
         except Exception:
             return False
 

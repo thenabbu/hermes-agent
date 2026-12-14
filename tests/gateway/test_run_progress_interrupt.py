@@ -6,10 +6,16 @@ and the drain loop should drop any already-queued events.  Without this
 guard, the stop acknowledgement appears first but is followed by a trail
 of tool-progress bubbles for calls that were already parsed from the LLM
 response — making the interrupt feel ignored.
+
+A mid-run correction (redirect/steer) is NOT a stop: it reaches the agent as
+a soft interrupt, so it must not silence the lane.
 """
 
+import asyncio
 import importlib
+import queue
 import sys
+import threading
 import time
 import types
 from types import SimpleNamespace
@@ -19,6 +25,14 @@ import pytest
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.session import SessionSource
+
+
+def _stop_event(is_set: bool) -> threading.Event:
+    """The ``_hard_interrupt_requested`` Event a real agent carries (agent/agent_init.py)."""
+    event = threading.Event()
+    if is_set:
+        event.set()
+    return event
 
 
 class ProgressCaptureAdapter(BasePlatformAdapter):
@@ -88,7 +102,9 @@ class InterruptedAgent:
         self.tools = []
         # Start already interrupted — simulates stop having already landed
         # by the time the agent batch starts firing tool.started events.
+        # A real Stop sets both the general flag and the hard-stop Event.
         self._interrupt_requested = True
+        self._hard_interrupt_requested = _stop_event(True)
 
     @property
     def is_interrupted(self) -> bool:
@@ -104,6 +120,35 @@ class InterruptedAgent:
         self.tool_progress_callback("tool.started", "web_search", "platform.moonshot.cn", {})
         time.sleep(0.35)  # let the drain loop attempt to process the queue
         return {"final_response": "interrupted", "messages": [], "api_calls": 1}
+
+
+class SoftRedirectAgent:
+    """A mid-run correction reaches the agent as a SOFT interrupt.
+
+    ``agent/interrupt_control.py`` ``redirect()`` sets ``_interrupt_requested``
+    alone ("redirect (a mid-request correction) is not a Stop"); the hard-stop
+    Event stays clear. Nothing clears the general flag until the next turn, so
+    progress must keep flowing on it for the rest of this one.
+    """
+
+    def __init__(self, **kwargs):
+        self.tool_progress_callback = kwargs.get("tool_progress_callback")
+        self.tools = []
+        self._interrupt_requested = False
+        self._hard_interrupt_requested = _stop_event(False)
+
+    @property
+    def is_interrupted(self) -> bool:
+        return self._interrupt_requested
+
+    def run_conversation(self, message, conversation_history=None, task_id=None):
+        self.tool_progress_callback("tool.started", "web_search", "before the correction", {})
+        time.sleep(1.8)  # health: allow HX013 -- outlast the progress loop's 1.5 s edit throttle
+        # Exactly what redirect() does mid-turn: soft flag only.
+        self._interrupt_requested = True
+        self.tool_progress_callback("tool.started", "terminal", "after the correction", {})
+        time.sleep(0.4)  # let the drain loop deliver it
+        return {"final_response": "done", "messages": [], "api_calls": 1}
 
 
 class PartialTruncationAgent:
@@ -248,6 +293,69 @@ async def test_progress_suppressed_when_agent_is_interrupted(monkeypatch, tmp_pa
             f"event '{leaked_query}' leaked into the UI after interrupt — "
             f"progress_callback / drain loop is not checking is_interrupted"
         )
+
+
+@pytest.mark.asyncio
+async def test_progress_keeps_flowing_after_a_soft_redirect(monkeypatch, tmp_path):
+    """A mid-run correction must not silence the rest of the turn.
+
+    ``is_interrupted`` covers redirects/steers too, and nothing clears it until
+    the next turn: gating progress on it made one correction stop every later
+    bubble, card and drain for the remaining minutes of a long turn.
+    """
+    adapter, result = await _run_once(
+        monkeypatch, tmp_path, SoftRedirectAgent, "sess-soft-redirect"
+    )
+    assert result["final_response"] == "done"
+
+    rendered = " ".join(c["content"] for c in adapter.sent) + " " + " ".join(
+        c["content"] for c in adapter.edits
+    )
+    assert "before the correction" in rendered  # the lane was live before it
+    assert "after the correction" in rendered, (
+        "a soft redirect (mid-run correction) silenced progress — only a real Stop may"
+    )
+
+
+@pytest.mark.parametrize("agent, suppressed", [
+    (SimpleNamespace(is_interrupted=True), True),  # runtime with no hard-stop Event: old semantics
+    (SimpleNamespace(is_interrupted=True, _hard_interrupt_requested=_stop_event(False)), False),
+    (SimpleNamespace(is_interrupted=True, _hard_interrupt_requested=_stop_event(True)), True),
+], ids=["no-event-runtime", "soft-redirect", "hard-stop"])
+def test_agent_interrupted_tracks_the_hard_stop_event(agent, suppressed):
+    """The guard reads the Stop Event, falling back to ``is_interrupted`` without one."""
+    from gateway.run_turn_progress import GatewayTurnProgressMixin
+
+    loop = GatewayTurnProgressMixin()
+    loop._ctx = SimpleNamespace(agent_holder=[agent])
+
+    assert loop._agent_interrupted() is suppressed
+
+
+@pytest.mark.asyncio
+async def test_a_hard_stop_drains_already_queued_events_silently():
+    """Events queued before the Stop landed are consumed, never rendered as late bubbles."""
+    from gateway.run_turn_progress import GatewayTurnProgressMixin
+
+    loop = GatewayTurnProgressMixin()
+    adapter = ProgressCaptureAdapter()
+    events = queue.Queue()
+    events.put("first search, already parsed")
+    events.put("second search, already parsed")
+    loop._ctx = SimpleNamespace(
+        source=SimpleNamespace(chat_id="-1001"), progress_queue=events, progress_grouping="group",
+        _progress_metadata={}, _run_still_current=lambda: True, _native_slack_task_cards=False,
+        agent_holder=[SimpleNamespace(is_interrupted=True, _hard_interrupt_requested=_stop_event(True))])
+    loop._runner = SimpleNamespace(_delivery_adapter_for=lambda source: adapter)
+
+    task = asyncio.create_task(loop.send_progress_messages())
+    await asyncio.sleep(0.05)  # a few ticks: both events are consumed without an await between
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert events.empty()
+    assert adapter.sent == [] and adapter.edits == []
 
 
 def test_partial_site_code_result_is_delivered_verbatim_not_double_wrapped():
