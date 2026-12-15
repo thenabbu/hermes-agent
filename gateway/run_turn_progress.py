@@ -176,19 +176,19 @@ class GatewayTurnProgressMixin:
         ``is_interrupted`` is not that signal: ``agent/interrupt_control.py`` sets
         ``_interrupt_requested`` for a SOFT interrupt too, and a mid-run redirect/steer is one
         ("redirect (a mid-request correction) is not a Stop"). Nothing clears it until the next
-        turn, so one correction early in a long turn silenced progress for the rest of it. Only a
-        real stop sets the ``_hard_interrupt_requested`` Event; runtimes without it keep the old
-        behaviour.
+        turn, so one correction early in a long turn silenced progress for the rest of it.
+        ``is_user_stop`` is the contract for the user's own Stop, and it excludes the system
+        producers (a watchdog, a timeout, a lost lease). Runtimes without the hard-cancel Event
+        keep the old behaviour.
         """
         try:
             agent = self._ctx.agent_holder[0] if self._ctx.agent_holder else None
             if agent is None:
                 return False
-            hard = getattr(agent, "_hard_interrupt_requested", None)
-            if hard is None:
+            if getattr(agent, "_hard_interrupt_requested", None) is None:
                 return bool(getattr(agent, "is_interrupted", False))
-            is_set = getattr(hard, "is_set", None)
-            return bool(is_set()) if callable(is_set) else bool(hard)
+            from agent.interrupt_control import is_user_stop
+            return is_user_stop(agent)
         except Exception:
             return False
 

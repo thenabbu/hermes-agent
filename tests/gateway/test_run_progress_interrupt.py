@@ -27,6 +27,9 @@ from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.session import SessionSource
 
 
+from agent.interrupt_control import _REASON_GATEWAY_SHUTDOWN as _SYSTEM_REASON
+
+
 def _stop_event(is_set: bool) -> threading.Event:
     """The ``_hard_interrupt_requested`` Event a real agent carries (agent/agent_init.py)."""
     event = threading.Event()
@@ -105,6 +108,7 @@ class InterruptedAgent:
         # A real Stop sets both the general flag and the hard-stop Event.
         self._interrupt_requested = True
         self._hard_interrupt_requested = _stop_event(True)
+        self._tool_interrupt_reason = "explicit stop requested"
 
     @property
     def is_interrupted(self) -> bool:
@@ -320,8 +324,11 @@ async def test_progress_keeps_flowing_after_a_soft_redirect(monkeypatch, tmp_pat
 @pytest.mark.parametrize("agent, suppressed", [
     (SimpleNamespace(is_interrupted=True), True),  # runtime with no hard-stop Event: old semantics
     (SimpleNamespace(is_interrupted=True, _hard_interrupt_requested=_stop_event(False)), False),
-    (SimpleNamespace(is_interrupted=True, _hard_interrupt_requested=_stop_event(True)), True),
-], ids=["no-event-runtime", "soft-redirect", "hard-stop"])
+    (SimpleNamespace(is_interrupted=True, _hard_interrupt_requested=_stop_event(True),
+                     _tool_interrupt_reason="explicit stop requested"), True),
+    (SimpleNamespace(is_interrupted=True, _hard_interrupt_requested=_stop_event(True),
+                     _tool_interrupt_reason=_SYSTEM_REASON), False),
+], ids=["no-event-runtime", "soft-redirect", "hard-stop", "system-producer"])
 def test_agent_interrupted_tracks_the_hard_stop_event(agent, suppressed):
     """The guard reads the Stop Event, falling back to ``is_interrupted`` without one."""
     from gateway.run_turn_progress import GatewayTurnProgressMixin
@@ -345,7 +352,8 @@ async def test_a_hard_stop_drains_already_queued_events_silently():
     loop._ctx = SimpleNamespace(
         source=SimpleNamespace(chat_id="-1001"), progress_queue=events, progress_grouping="group",
         _progress_metadata={}, _run_still_current=lambda: True, _native_slack_task_cards=False,
-        agent_holder=[SimpleNamespace(is_interrupted=True, _hard_interrupt_requested=_stop_event(True))])
+        agent_holder=[SimpleNamespace(is_interrupted=True, _hard_interrupt_requested=_stop_event(True),
+                                  _tool_interrupt_reason="explicit stop requested")])
     loop._runner = SimpleNamespace(_delivery_adapter_for=lambda source: adapter)
 
     task = asyncio.create_task(loop.send_progress_messages())
